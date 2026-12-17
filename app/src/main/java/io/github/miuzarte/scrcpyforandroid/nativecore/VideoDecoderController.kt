@@ -298,8 +298,9 @@ internal class VideoDecoderController(
             // and can trigger downgrade/restart.
             return
         }
-        decoder = newDecoder
+        // Replay bootstrap packets before exposing the decoder so concurrent feed() calls cannot duplicate them.
         replayBootstrapPackets(newDecoder)
+        decoder = newDecoder
     }
 
     // ---------- Packet feeding ----------
@@ -311,8 +312,11 @@ internal class VideoDecoderController(
      * entered an error state (the facade should restart the session in that case).
      */
     fun feed(packet: Scrcpy.Session.VideoPacket): Boolean {
-        cacheBootstrapPacket(packet)
-        val dec = synchronized(controllerLock) { decoder } ?: return true
+        // Cache and read decoder under the same lock so a packet is never both replayed and fed again.
+        val dec = synchronized(controllerLock) {
+            cacheBootstrapPacket(packet)
+            decoder
+        } ?: return true
         runCatching {
             dec.feedAnnexB(
                 packet.data,
