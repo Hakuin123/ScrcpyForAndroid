@@ -2,6 +2,15 @@ name: Android Build and Release
 
 on:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Build type"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
   push:
     tags:
       - "*"
@@ -84,13 +93,19 @@ jobs:
         run: chmod +x gradlew
 
       - name: Decode signing keystore
+        if: ${{ inputs.build_type != 'debug' }}
         shell: bash
         run: |
           set -euo pipefail
           echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RELEASE_STORE_FILE"
 
-      - name: Build signed release APKs
-        run: ./gradlew clean assembleRelease
+      - name: Build APKs (${{ inputs.build_type || 'release' }})
+        run: |
+          if [[ "${{ inputs.build_type }}" == "debug" ]]; then
+            ./gradlew clean assembleDebug
+          else
+            ./gradlew clean assembleRelease
+          fi
 
       - name: Collect CI APKs
         run: |
