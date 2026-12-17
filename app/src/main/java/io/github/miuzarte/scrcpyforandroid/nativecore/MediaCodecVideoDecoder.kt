@@ -39,6 +39,7 @@ class MediaCodecVideoDecoder(
     private val decoderMime = mimeType
     private var inCount = 0L
     private var outCount = 0L
+    private var consecutiveInputDrops = 0
     private var fpsWindowStartNs = System.nanoTime()
     private var fpsWindowFrameCount = 0
 
@@ -71,6 +72,8 @@ class MediaCodecVideoDecoder(
             )
         }
         val format = MediaFormat.createVideoFormat(mimeType, width, height)
+        // Provide a floor for input buffer size so OMX decoders don't overflow on large keyframes.
+        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height, MIN_MAX_INPUT_SIZE))
         if (sps != null) {
             format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
         }
@@ -103,16 +106,29 @@ class MediaCodecVideoDecoder(
             return
         }
         runCatching {
+            // Drain finished outputs first so a full output queue does not starve input buffers.
+            drainOutput()
             var inputIndex = codec.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (inputIndex < 0 && (isConfig || isKeyFrame)) {
-                // Retry for critical packets to reduce startup stalls on av1/hevc.
+            if (inputIndex < 0) {
+                // Retry once after draining newly produced outputs to avoid unnecessary drops.
                 drainOutput()
-                inputIndex = codec.dequeueInputBuffer(CRITICAL_INPUT_TIMEOUT_US)
+                val retryTimeoutUs = if (isConfig || isKeyFrame) CRITICAL_INPUT_TIMEOUT_US else INPUT_TIMEOUT_US
+                inputIndex = codec.dequeueInputBuffer(retryTimeoutUs)
             }
             if (inputIndex >= 0) {
+                consecutiveInputDrops = 0
                 val inBuf = codec.getInputBuffer(inputIndex)
-                inBuf?.clear()
-                inBuf?.put(data)
+                if (inBuf == null || inBuf.capacity() < data.size) {
+                    Log.w(
+                        TAG,
+                        "input buffer too small: mime=$decoderMime capacity=${inBuf?.capacity()} data=${data.size}",
+                    )
+                    // Return the dequeued slot to the codec so input buffers are not leaked.
+                    codec.queueInputBuffer(inputIndex, 0, 0, ptsUs, 0)
+                    return@runCatching
+                }
+                inBuf.clear()
+                inBuf.put(data)
                 var flags = 0
                 if (isKeyFrame) {
                     flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
@@ -129,11 +145,16 @@ class MediaCodecVideoDecoder(
                     )
                 }
             } else {
-                if (isConfig || isKeyFrame) {
+                consecutiveInputDrops += 1
+                if (isConfig || isKeyFrame || consecutiveInputDrops >= MAX_CONSECUTIVE_INPUT_DROPS) {
                     Log.w(
                         TAG,
-                        "drop critical packet: mime=$decoderMime size=${data.size} key=$isKeyFrame cfg=$isConfig",
+                        "drop packet: mime=$decoderMime size=${data.size} key=$isKeyFrame cfg=$isConfig drops=$consecutiveInputDrops",
                     )
+                }
+                // Repeated input starvation means the codec is wedged; fail so the controller rebuilds it.
+                if (consecutiveInputDrops >= MAX_CONSECUTIVE_INPUT_DROPS) {
+                    throw IllegalStateException("Decoder input stalled ($consecutiveInputDrops consecutive drops)")
                 }
             }
             drainOutput()
@@ -204,6 +225,9 @@ class MediaCodecVideoDecoder(
                     continue
                 }
 
+                // Some OMX decoders still emit this deprecated code; ignore it so draining continues.
+                outIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> continue
+
                 else -> return
             }
         }
@@ -248,6 +272,8 @@ class MediaCodecVideoDecoder(
         private const val INPUT_TIMEOUT_US = 10_000L
         private const val CRITICAL_INPUT_TIMEOUT_US = 50_000L
         private const val OUTPUT_TIMEOUT_US = 0L
+        private const val MAX_CONSECUTIVE_INPUT_DROPS = 30
+        private const val MIN_MAX_INPUT_SIZE = 1024 * 1024
         private const val FPS_WINDOW_NS = 1_000_000_000L
     }
 }
